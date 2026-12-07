@@ -140,6 +140,48 @@ class ConfigurablePrVelocityStream(ConfigurableSearchCountStream):
             yield query.replace(match.group(0), f"closed:{day}..{day}")
             current += timedelta(days=1)
 
+    def _iter_sub_day_queries(self, day_query: str, api_url_base: str):
+        """Split an over-cap day into time-of-day windows that each fit the search cap.
+
+        GitHub search accepts ISO 8601 timestamps in ``closed:`` ranges, so a day
+        with more results than the cap is bisected until every window fits.
+        """
+        match = CLOSED_CAPTURE_RE.search(day_query)
+        if not match:
+            raise self._over_cap_error(day_query)
+        start = datetime.strptime(match.group(1), "%Y-%m-%d")
+        end = datetime.strptime(match.group(2), "%Y-%m-%d") + timedelta(days=1, seconds=-1)
+        yield from self._bisect_closed_window(day_query, match.group(0), start, end, api_url_base)
+
+    def _bisect_closed_window(self, day_query, closed_clause, start, end, api_url_base):
+        if start >= end:
+            raise self._over_cap_error(day_query.replace(closed_clause, self._closed_clause(start, end)))
+        mid = start + timedelta(seconds=int((end - start).total_seconds()) // 2)
+        for lo, hi in ((start, mid), (mid + timedelta(seconds=1), end)):
+            window_query = day_query.replace(closed_clause, self._closed_clause(lo, hi))
+            count = self._search_aggregate_count(window_query, api_url_base)
+            if count == 0:
+                continue
+            if count <= NODES_THRESHOLD:
+                yield window_query
+            else:
+                yield from self._bisect_closed_window(day_query, closed_clause, lo, hi, api_url_base)
+
+    @staticmethod
+    def _closed_clause(start: datetime, end: datetime) -> str:
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        return f"closed:{start.strftime(fmt)}..{end.strftime(fmt)}"
+
+    @staticmethod
+    def _over_cap_error(query: str) -> RuntimeError:
+        return RuntimeError(
+            "pr_velocity window exceeds GitHub search cap: "
+            f"GitHub GraphQL search returns at most {NODES_THRESHOLD} results per query, "
+            "and this window cannot be split any further. "
+            "Narrow the configured query, for example by splitting it into repo-scoped "
+            f"or otherwise more selective queries. Query: {query}"
+        )
+
     def _node_to_row(self, node: dict, instance: str, org: str, month: str, now: str) -> dict:
         repo_name = node["repository"].get("name") or node["repository"]["nameWithOwner"].split("/")[-1]
         merged_at = node.get("mergedAt")
@@ -195,12 +237,14 @@ class ConfigurablePrVelocityStream(ConfigurableSearchCountStream):
             else:
                 for day_query in self._iter_day_queries(query):
                     day_count = self._search_aggregate_count(day_query, api_url_base)
-                    if day_count > NODES_THRESHOLD:
-                        raise RuntimeError(
-                            "pr_velocity day window exceeds GitHub search cap: "
-                            f"GitHub GraphQL search returns at most {NODES_THRESHOLD} results per query, "
-                            f"but this day matched {day_count}. "
-                            "Narrow the configured query, for example by splitting it into repo-scoped "
-                            f"or otherwise more selective queries. Query: {day_query}"
+                    if day_count == 0:
+                        continue
+                    if day_count <= NODES_THRESHOLD:
+                        windows = [day_query]
+                    else:
+                        # A single busy day can still exceed the cap: split it by time of day.
+                        windows = self._iter_sub_day_queries(day_query, api_url_base)
+                    for window_query in windows:
+                        yield from self._process_window(
+                            window_query, api_url_base, instance, org, month, now, markers, reviewer
                         )
-                    yield from self._process_window(day_query, api_url_base, instance, org, month, now, markers, reviewer)

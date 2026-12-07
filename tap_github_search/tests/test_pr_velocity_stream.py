@@ -296,22 +296,83 @@ def test_get_records_leaves_query_unchanged_without_max_pr_age_days():
     )
 
 
-def test_get_records_fails_when_single_day_exceeds_search_cap():
+_MONTH_PARTITION = {
+    "org": "example-org",
+    "month": "2026-04",
+    "search_query": "org:example-org type:pr is:closed closed:2026-04-01..2026-04-30",
+    "api_url_base": DEFAULT_API_BASE_URL,
+}
+
+
+def test_get_records_splits_over_cap_day_by_time_of_day():
+    stream = _mk_velocity(max_pr_age_days=365)
+
+    def fake_count(query, _api_url_base):
+        if "closed:2026-04-01..2026-04-30" in query:
+            return NODES_THRESHOLD + 500
+        if "closed:2026-04-02..2026-04-02" in query:
+            return NODES_THRESHOLD + 61
+        if "closed:2026-04-02T00:00:00Z..2026-04-02T11:59:59Z" in query:
+            return NODES_THRESHOLD + 1
+        if "closed:2026-04-02T" in query:
+            return 30
+        return 5
+
+    with patch.object(stream, "_search_aggregate_count", side_effect=fake_count), \
+         patch.object(stream, "_process_window", return_value=[]) as fake_process:
+        list(stream.get_records(dict(_MONTH_PARTITION)))
+
+    queries = [call[0][0] for call in fake_process.call_args_list]
+    busy_day = [q for q in queries if "2026-04-02" in q]
+    # Morning half is over the cap and gets bisected again; afternoon half fits.
+    assert busy_day == [
+        "org:example-org type:pr is:closed "
+        "closed:2026-04-02T00:00:00Z..2026-04-02T05:59:59Z created:>=2025-04-01",
+        "org:example-org type:pr is:closed "
+        "closed:2026-04-02T06:00:00Z..2026-04-02T11:59:59Z created:>=2025-04-01",
+        "org:example-org type:pr is:closed "
+        "closed:2026-04-02T12:00:00Z..2026-04-02T23:59:59Z created:>=2025-04-01",
+    ]
+    # Other days keep their plain day windows.
+    assert len(queries) == 29 + 3
+    assert "closed:2026-04-01..2026-04-01" in queries[0]
+
+
+def test_get_records_skips_empty_days_and_sub_windows():
     stream = _mk_velocity()
-    with patch.object(stream, "_search_aggregate_count", side_effect=[NODES_THRESHOLD + 1, NODES_THRESHOLD + 1]):
+
+    def fake_count(query, _api_url_base):
+        if "closed:2026-04-01..2026-04-30" in query:
+            return NODES_THRESHOLD + 1
+        if "closed:2026-04-02..2026-04-02" in query:
+            return NODES_THRESHOLD + 1
+        if "closed:2026-04-02T00:00:00Z" in query:
+            return 0
+        if "closed:2026-04-02T12:00:00Z" in query:
+            return NODES_THRESHOLD
+        return 0
+
+    with patch.object(stream, "_search_aggregate_count", side_effect=fake_count), \
+         patch.object(stream, "_process_window", return_value=[]) as fake_process:
+        list(stream.get_records(dict(_MONTH_PARTITION)))
+
+    assert [call[0][0] for call in fake_process.call_args_list] == [
+        "org:example-org type:pr is:closed closed:2026-04-02T12:00:00Z..2026-04-02T23:59:59Z"
+    ]
+
+
+def test_get_records_fails_when_single_second_exceeds_search_cap():
+    stream = _mk_velocity()
+    with patch.object(stream, "_search_aggregate_count", return_value=NODES_THRESHOLD + 1):
         try:
-            list(stream.get_records({
-                "org": "example-org",
-                "month": "2026-04",
-                "search_query": "org:example-org type:pr is:closed closed:2026-04-01..2026-04-30",
-                "api_url_base": DEFAULT_API_BASE_URL,
-            }))
+            list(stream.get_records(dict(_MONTH_PARTITION)))
         except RuntimeError as exc:
             assert "exceeds GitHub search cap" in str(exc)
             assert "GitHub GraphQL search returns at most" in str(exc)
             assert "repo-scoped" in str(exc)
+            assert "closed:2026-04-01T00:00:00Z..2026-04-01T00:00:00Z" in str(exc)
         else:
-            raise AssertionError("expected over-cap day window to fail")
+            raise AssertionError("expected an unsplittable over-cap window to fail")
 
 
 def test_b64_config_overrides_existing_search_config(monkeypatch):
