@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, ClassVar, Iterable
 
 from singer_sdk import typing as th
@@ -17,6 +17,8 @@ from tap_github_search.search_count_streams import (
 
 DEFAULT_INSTANCE = "github_com"
 CLOSED_CAPTURE_RE = re.compile(r"closed:(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})")
+ONE_DAY = timedelta(days=1)
+ONE_SECOND = timedelta(seconds=1)
 
 
 def _hours_between(created: str | None, closed: str | None) -> float | None:
@@ -128,49 +130,47 @@ class ConfigurablePrVelocityStream(ConfigurableSearchCountStream):
             after = page_info["endCursor"]
         return ids
 
-    def _iter_day_queries(self, query: str):
+    @staticmethod
+    def _parse_closed_window(query: str) -> tuple[str, datetime, datetime] | None:
+        """Return the query's ``closed:`` clause and the window it covers, to the second."""
         match = CLOSED_CAPTURE_RE.search(query)
         if not match:
-            yield query
-            return
-        current = datetime.strptime(match.group(1), "%Y-%m-%d")
-        end = datetime.strptime(match.group(2), "%Y-%m-%d")
-        while current <= end:
-            day = current.strftime("%Y-%m-%d")
-            yield query.replace(match.group(0), f"closed:{day}..{day}")
-            current += timedelta(days=1)
+            return None
+        start = datetime.strptime(match.group(1), "%Y-%m-%d")
+        end = datetime.strptime(match.group(2), "%Y-%m-%d") + ONE_DAY - ONE_SECOND
+        return match.group(0), start, end
 
-    def _iter_sub_day_queries(self, day_query: str, api_url_base: str):
-        """Split an over-cap day into time-of-day windows that each fit the search cap.
+    @staticmethod
+    def _closed_clause(start: datetime, end: datetime) -> str:
+        """Render a window as a ``closed:`` clause: plain dates for whole days, timestamps otherwise."""
+        whole_days = start.time() == time.min and end.time() == time(23, 59, 59)
+        fmt = "%Y-%m-%d" if whole_days else "%Y-%m-%dT%H:%M:%SZ"
+        return f"closed:{start.strftime(fmt)}..{end.strftime(fmt)}"
+
+    @staticmethod
+    def _iter_day_windows(start: datetime, end: datetime):
+        while start <= end:
+            yield start, start + ONE_DAY - ONE_SECOND
+            start += ONE_DAY
+
+    def _iter_capped_queries(self, render_query, start: datetime, end: datetime, api_url_base: str):
+        """Bisect an over-cap window until every part fits the search cap, yielding their queries.
 
         GitHub search accepts ISO 8601 timestamps in ``closed:`` ranges, so a day
-        with more results than the cap is bisected until every window fits.
+        with more results than the cap can be split by time of day.
         """
-        match = CLOSED_CAPTURE_RE.search(day_query)
-        if not match:
-            raise self._over_cap_error(day_query)
-        start = datetime.strptime(match.group(1), "%Y-%m-%d")
-        end = datetime.strptime(match.group(2), "%Y-%m-%d") + timedelta(days=1, seconds=-1)
-        yield from self._bisect_closed_window(day_query, match.group(0), start, end, api_url_base)
-
-    def _bisect_closed_window(self, day_query, closed_clause, start, end, api_url_base):
         if start >= end:
-            raise self._over_cap_error(day_query.replace(closed_clause, self._closed_clause(start, end)))
+            raise self._over_cap_error(render_query(start, end))
         mid = start + timedelta(seconds=int((end - start).total_seconds()) // 2)
-        for lo, hi in ((start, mid), (mid + timedelta(seconds=1), end)):
-            window_query = day_query.replace(closed_clause, self._closed_clause(lo, hi))
+        for lo, hi in ((start, mid), (mid + ONE_SECOND, end)):
+            window_query = render_query(lo, hi)
             count = self._search_aggregate_count(window_query, api_url_base)
             if count == 0:
                 continue
             if count <= NODES_THRESHOLD:
                 yield window_query
             else:
-                yield from self._bisect_closed_window(day_query, closed_clause, lo, hi, api_url_base)
-
-    @staticmethod
-    def _closed_clause(start: datetime, end: datetime) -> str:
-        fmt = "%Y-%m-%dT%H:%M:%SZ"
-        return f"closed:{start.strftime(fmt)}..{end.strftime(fmt)}"
+                yield from self._iter_capped_queries(render_query, lo, hi, api_url_base)
 
     @staticmethod
     def _over_cap_error(query: str) -> RuntimeError:
@@ -235,7 +235,16 @@ class ConfigurablePrVelocityStream(ConfigurableSearchCountStream):
             if month_count <= NODES_THRESHOLD:
                 yield from self._process_window(query, api_url_base, instance, org, month, now, markers, reviewer)
             else:
-                for day_query in self._iter_day_queries(query):
+                closed_window = self._parse_closed_window(query)
+                if closed_window is None:
+                    raise self._over_cap_error(query)
+                closed_clause, month_start, month_end = closed_window
+
+                def render_query(start: datetime, end: datetime, query=query, closed_clause=closed_clause) -> str:
+                    return query.replace(closed_clause, self._closed_clause(start, end))
+
+                for day_start, day_end in self._iter_day_windows(month_start, month_end):
+                    day_query = render_query(day_start, day_end)
                     day_count = self._search_aggregate_count(day_query, api_url_base)
                     if day_count == 0:
                         continue
@@ -243,7 +252,7 @@ class ConfigurablePrVelocityStream(ConfigurableSearchCountStream):
                         windows = [day_query]
                     else:
                         # A single busy day can still exceed the cap: split it by time of day.
-                        windows = self._iter_sub_day_queries(day_query, api_url_base)
+                        windows = self._iter_capped_queries(render_query, day_start, day_end, api_url_base)
                     for window_query in windows:
                         yield from self._process_window(
                             window_query, api_url_base, instance, org, month, now, markers, reviewer

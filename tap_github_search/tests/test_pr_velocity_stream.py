@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
+import random
+import re
 from unittest.mock import patch
 
 from tap_github_search.pr_velocity_stream import ConfigurablePrVelocityStream
@@ -373,6 +375,124 @@ def test_get_records_fails_when_single_second_exceeds_search_cap():
             assert "closed:2026-04-01T00:00:00Z..2026-04-01T00:00:00Z" in str(exc)
         else:
             raise AssertionError("expected an unsplittable over-cap window to fail")
+
+
+def test_get_records_fails_when_over_cap_query_has_no_closed_clause():
+    stream = _mk_velocity()
+    partition = dict(_MONTH_PARTITION, search_query="org:example-org type:pr is:closed")
+    with patch.object(stream, "_search_aggregate_count", return_value=NODES_THRESHOLD + 1) as fake_count:
+        try:
+            list(stream.get_records(partition))
+        except RuntimeError as exc:
+            assert "exceeds GitHub search cap" in str(exc)
+            assert "Query: org:example-org type:pr is:closed" in str(exc)
+        else:
+            raise AssertionError("expected an over-cap query without a closed: clause to fail")
+
+    # Nothing to split on, so it fails without issuing further count queries.
+    assert fake_count.call_count == 1
+
+
+def test_closed_clause_uses_plain_dates_only_for_whole_days():
+    render = ConfigurablePrVelocityStream._closed_clause
+    assert render(datetime(2026, 4, 2), datetime(2026, 4, 2, 23, 59, 59)) == "closed:2026-04-02..2026-04-02"
+    assert render(datetime(2026, 4, 1), datetime(2026, 4, 30, 23, 59, 59)) == "closed:2026-04-01..2026-04-30"
+    assert render(datetime(2026, 4, 2), datetime(2026, 4, 2, 11, 59, 59)) == (
+        "closed:2026-04-02T00:00:00Z..2026-04-02T11:59:59Z"
+    )
+    assert render(datetime(2026, 4, 2, 12), datetime(2026, 4, 2, 23, 59, 59)) == (
+        "closed:2026-04-02T12:00:00Z..2026-04-02T23:59:59Z"
+    )
+
+
+_TS_WINDOW_RE = re.compile(r"closed:(\S+?)\.\.(\S+)")
+
+
+def _window_bounds(query):
+    """Parse the closed: window of a generated query back into datetimes (test helper)."""
+    start_text, end_text = _TS_WINDOW_RE.search(query).groups()
+    if "T" in start_text:
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        return datetime.strptime(start_text, fmt), datetime.strptime(end_text, fmt)
+    start = datetime.strptime(start_text, "%Y-%m-%d")
+    end = datetime.strptime(end_text, "%Y-%m-%d") + timedelta(days=1, seconds=-1)
+    return start, end
+
+
+def test_capped_windows_cover_every_pr_exactly_once():
+    stream = _mk_velocity()
+    day_start = datetime(2026, 4, 2)
+    day_end = datetime(2026, 4, 2, 23, 59, 59)
+    rng = random.Random(0)
+    # 2500 PRs spread over the day plus a 3000-PR burst inside one minute, so the
+    # bisection has to go deep and through odd-length windows.
+    closed_times = [day_start + timedelta(seconds=rng.randrange(86400)) for _ in range(2500)]
+    closed_times += [datetime(2026, 4, 2, 12, 0, second) for second in range(60) for _ in range(50)]
+
+    def fake_count(query, _api_url_base):
+        lo, hi = _window_bounds(query)
+        return sum(lo <= closed <= hi for closed in closed_times)
+
+    def render_query(start, end):
+        return f"org:example-org type:pr is:closed {stream._closed_clause(start, end)}"
+
+    with patch.object(stream, "_search_aggregate_count", side_effect=fake_count):
+        queries = list(stream._iter_capped_queries(render_query, day_start, day_end, DEFAULT_API_BASE_URL))
+
+    windows = [_window_bounds(query) for query in queries]
+    assert len(windows) > 2
+    assert all(day_start <= lo <= hi <= day_end for lo, hi in windows)
+    # In order and never overlapping.
+    assert all(prev_hi < lo for (_, prev_hi), (lo, _) in zip(windows, windows[1:]))
+    # Every window fits the cap and every PR lands in exactly one of them.
+    counts = [sum(lo <= closed <= hi for closed in closed_times) for lo, hi in windows]
+    assert all(0 < count <= NODES_THRESHOLD for count in counts)
+    assert sum(counts) == len(closed_times)
+
+
+def test_get_records_emits_rows_from_time_of_day_windows():
+    reviewer = "reviewed-by:review-bot"
+    stream = _mk_velocity(reviewer=reviewer)
+    base = "org:example-org type:pr is:closed"
+    morning = f"{base} closed:2026-04-02T00:00:00Z..2026-04-02T11:59:59Z"
+    afternoon = f"{base} closed:2026-04-02T12:00:00Z..2026-04-02T23:59:59Z"
+
+    def node(number, closed_at):
+        return {
+            "number": number,
+            "repository": {"nameWithOwner": "example-org/example-repo", "name": "example-repo"},
+            "createdAt": "2026-04-01T00:00:00Z",
+            "closedAt": closed_at,
+            "mergedAt": closed_at,
+            "author": {"login": "author-one"},
+            "bodyText": "",
+        }
+
+    counts = {
+        f"{base} closed:2026-04-01..2026-04-30": NODES_THRESHOLD + 2,
+        f"{base} closed:2026-04-02..2026-04-02": NODES_THRESHOLD + 2,
+        morning: 1,
+        afternoon: NODES_THRESHOLD,
+    }
+    nodes_by_query = {
+        morning: [node(1, "2026-04-02T03:00:00Z")],
+        afternoon: [node(2, "2026-04-02T15:00:00Z")],
+    }
+    reviewed_by_query = {
+        f"{morning} {reviewer}": set(),
+        f"{afternoon} {reviewer}": {"example-org/example-repo#2"},
+    }
+
+    with patch.object(stream, "_search_aggregate_count", side_effect=lambda query, _: counts.get(query, 0)), \
+         patch.object(stream, "_iter_pr_nodes", side_effect=lambda query, _: iter(nodes_by_query[query])), \
+         patch.object(stream, "_collect_pr_ids", side_effect=lambda query, _: reviewed_by_query[query]):
+        rows = list(stream.get_records(dict(_MONTH_PARTITION)))
+
+    assert [(row["pr_number"], row["closed_at"], row["is_ai_reviewed"]) for row in rows] == [
+        (1, "2026-04-02T03:00:00Z", False),
+        (2, "2026-04-02T15:00:00Z", True),
+    ]
+    assert {row["month"] for row in rows} == {"2026-04"}
 
 
 def test_b64_config_overrides_existing_search_config(monkeypatch):
